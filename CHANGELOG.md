@@ -4,6 +4,15 @@ All notable changes to this integration are documented here. The format
 loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.6.0]
+
+- feat(media_source): new combined doorbell-recordings media source
+  `media-source://villa_gw`. Merges the local rolling cache and the
+  gdrive_upload Drive archive into one deduplicated list (local preferred by
+  filename stem) and strips Google's broken `thumbnailLink` from Drive clips so
+  the gallery card never renders a broken thumbnail. Graceful degradation when
+  either sub-source is unavailable.
+
 ## [0.5.0] — 2026-05-30
 
 ### Changed
