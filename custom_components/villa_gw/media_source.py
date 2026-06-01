@@ -67,11 +67,17 @@ class VillaGwRecordingsMediaSource(MediaSource):
         local_children = await self._safe_children(LOCAL_SOURCE_URI)
         drive_children = await self._safe_children(DRIVE_SOURCE_URI)
 
-        local_stems = {_stem(c.title) for c in local_children}
+        # Only local *videos* shadow a Drive clip; a lone .jpg snapshot sidecar
+        # must not hide the Drive video it is a thumbnail for.
+        local_video_stems = {
+            _stem(c.title)
+            for c in local_children
+            if c.media_class == MediaClass.VIDEO
+        }
         deduped_drive: list[BrowseMediaSource] = []
         for child in drive_children:
-            if _stem(child.title) in local_stems:
-                continue  # same clip exists locally → prefer local
+            if _stem(child.title) in local_video_stems:
+                continue  # same video exists locally → prefer local
             child.thumbnail = None  # drop Google's broken thumbnailLink
             deduped_drive.append(child)
 
@@ -97,4 +103,8 @@ class VillaGwRecordingsMediaSource(MediaSource):
         except Exception as err:  # noqa: BLE001 - gallery must never hard-fail
             _LOGGER.warning("Doorbell gallery: source %s unavailable: %s", uri, err)
             return []
-        return [child for child in (node.children or []) if child.can_play]
+        return [
+            child
+            for child in (node.children or [])
+            if child.can_play and child.title
+        ]

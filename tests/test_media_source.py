@@ -100,9 +100,9 @@ ms = _load("villa_gw_mstest.media_source", PKG / "media_source.py")
 
 # ──────────────────────────────────────────── helpers
 
-def _file(domain, title, thumbnail=None):
+def _file(domain, title, thumbnail=None, media_class="video"):
     return _BrowseMediaSource(
-        domain=domain, identifier=title, media_class="video",
+        domain=domain, identifier=title, media_class=media_class,
         media_content_type="video/mp4", title=title,
         can_play=True, can_expand=False, thumbnail=thumbnail,
     )
@@ -139,7 +139,7 @@ def _browse():
 def test_dedup_drops_drive_clip_present_locally():
     local = [
         _file("media_source", "2026-05-22_19-04-32_doorbell.mp4"),
-        _file("media_source", "2026-05-22_19-04-32_doorbell.jpg"),
+        _file("media_source", "2026-05-22_19-04-32_doorbell.jpg", media_class="image"),
     ]
     drive = [
         _file("gdrive_upload", "2026-05-22_19-04-32_doorbell.mp4", thumbnail="https://drive/t"),
@@ -152,6 +152,7 @@ def test_dedup_drops_drive_clip_present_locally():
     kept = next(c for c in node.children if c.title == "2026-05-22_19-04-32_doorbell.mp4")
     assert kept.domain == "media_source"  # local preferred
     assert "2026-04-01_08-00-00_doorbell.mp4" in titles  # older drive-only kept
+    assert "2026-05-22_19-04-32_doorbell.jpg" in titles  # local sidecar kept
 
 
 def test_drive_thumbnail_is_stripped():
@@ -163,7 +164,7 @@ def test_drive_thumbnail_is_stripped():
 
 
 def test_local_children_passthrough_unchanged():
-    jpg = _file("media_source", "2026-05-22_19-04-32_doorbell.jpg", thumbnail="/media/x.jpg")
+    jpg = _file("media_source", "2026-05-22_19-04-32_doorbell.jpg", thumbnail="/media/x.jpg", media_class="image")
     with _patch([jpg], []):
         node = _browse()
     assert len(node.children) == 1
@@ -210,3 +211,23 @@ def test_resolve_raises_unresolvable():
     src = ms.VillaGwRecordingsMediaSource(MagicMock())
     with pytest.raises(_Unresolvable):
         asyncio.run(src.async_resolve_media(MagicMock()))
+
+
+def test_local_jpg_sidecar_does_not_hide_drive_video():
+    # Local has only the .jpg snapshot (its .mp4 rotated out / recording failed);
+    # Drive still has the .mp4 — the Drive video must be kept, not shadowed.
+    local = [_file("media_source", "2026-03-01_07-00-00_doorbell.jpg", media_class="image")]
+    drive = [_file("gdrive_upload", "2026-03-01_07-00-00_doorbell.mp4")]
+    with _patch(local, drive):
+        node = _browse()
+    pairs = [(c.domain, c.title) for c in node.children]
+    assert ("gdrive_upload", "2026-03-01_07-00-00_doorbell.mp4") in pairs  # drive video kept
+    assert ("media_source", "2026-03-01_07-00-00_doorbell.jpg") in pairs  # local sidecar kept
+
+
+def test_none_titled_child_is_filtered():
+    bad = _BrowseMediaSource(domain="media_source", title=None, can_play=True)
+    good = _file("media_source", "2026-05-22_19-04-32_doorbell.mp4")
+    with _patch([bad, good], []):
+        node = _browse()
+    assert [c.title for c in node.children] == ["2026-05-22_19-04-32_doorbell.mp4"]
