@@ -18,3 +18,7 @@ secrets.local.md
 firmware-dump/
 /tmp_dump/
 villa_gw_dump/
+
+# Vertrauliche RE-/Security-Doku + lokale Claude-Config: nur lokal halten (Coordinated Disclosure)
+docs/
+.claude/
