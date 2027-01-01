@@ -180,12 +180,11 @@ class VillaGwPollMixin:
             self.doorbell_active = True
             self.call_active = True
             self.last_doorbell_at = datetime.now(timezone.utc)
-            # Counters increment here (poll-path) AND in _on_log_event
-            # (log-tail-path); the _fire() dedup window keeps each visible
-            # event single, but we want the counter to bump exactly once per
-            # logical event so we only do it here in the poll path.
-            self.doorbell_count_today += 1
-            self.call_count_today += 1
+            # Daily counters are bumped centrally in `_fire()` at the dedup
+            # gate (see coordinator_events._fire) — NOT here. Counting in the
+            # poll path alone missed short ring pulses the 1 Hz poll never
+            # observed (they arrive only via log-tail/SIP). Incrementing here
+            # too would double-count, since this path also fires the events.
             self._fire(EVENT_CALL_INCOMING, {"state": new_state, "call": new_call})
             self._fire(
                 EVENT_DOORBELL_RINGING,

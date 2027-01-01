@@ -138,11 +138,8 @@ class VillaGwEventsMixin:
         loop_now = self.hass.loop.time()
 
         # State mirror + bookkeeping.
-        # Counters (doorbell/call/unlock) are incremented from the POLL-PATH
-        # transition handler (`_on_state_transition`) to avoid double-counting
-        # when both poll-loop and log-tail are active. Door-unlocked is the
-        # exception: it has no poll-path equivalent (no state-machine flip),
-        # so we count it here.
+        # Ring and call counters are bumped in `_fire()`. Door-unlocked only
+        # ever arrives here, so it is counted here.
         if etype == "doorbell_ringing":
             self.doorbell_active = True
             self.last_doorbell_at = wall_now
@@ -230,6 +227,18 @@ class VillaGwEventsMixin:
         if now - last < DEDUP_WINDOW:
             return  # already fired recently (from the other source)
         self._last_event_at[event_type] = now
+        # Daily counters bump exactly once per *logical* event here — at the
+        # dedup gate — so they count regardless of which path (1 Hz poll,
+        # log-tail or SIP) won the race. Counting in the poll path alone
+        # undercounted: a short ring pulse the 1 Hz poll never observed
+        # (detected only via log-tail/SIP) updated `last_doorbell_at` but
+        # never bumped the counter, so "Klingeln heute" stayed 0 despite a
+        # ring. The 2 s DEDUP_WINDOW (> the 1 s poll) keeps the other path's
+        # follow-up fire from double-counting.
+        if event_type == EVENT_DOORBELL_RINGING:
+            self.doorbell_count_today += 1
+        elif event_type == EVENT_CALL_INCOMING:
+            self.call_count_today += 1
         # Track last fired ring source for the diagnostic sensor — only the
         # winning path updates the field; suppressed duplicates don't.
         source_changed = False
