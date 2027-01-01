@@ -317,3 +317,56 @@ def test_state_transition_call_to_no_call_ends_call():
     assert coord.call_active is False
     assert coord.doorbell_active is False
     assert const.EVENT_CALL_ENDED in {et for et, _ in coord.hass.bus.fired}
+
+
+# ──────────────────────────────────────────── silent log tail → resync
+
+class _FakeTailClient:
+    def __init__(self, last_line_at=None):
+        self.log_tail_last_line_at = last_line_at
+        self.resyncs = 0
+
+    def request_log_resync(self):
+        self.resyncs += 1
+
+
+def _transition(prev, new, last_line_at, line_during_grace=False):
+    import asyncio
+
+    coord = _make_coord()
+    coord.client = _FakeTailClient(last_line_at)
+    coord._tail_task = object()
+    later = []
+    coord.hass.loop.call_later = lambda delay, fn, *a: later.append((fn, a))
+    asyncio.run(coord._on_state_transition(prev, [0], new, [0]))
+    if line_during_grace:
+        coord.client.log_tail_last_line_at = coord.hass.loop.time() + 1
+    for fn, a in later:
+        fn(*a)
+    return coord.client.resyncs
+
+
+def test_state_change_without_log_line_forces_resync():
+    for new in (1, 2, 3):
+        assert _transition(0, new, None) == 1
+        assert _transition(0, new, 900.0) == 1
+
+
+def test_state_change_with_log_line_does_not_resync():
+    assert _transition(0, 2, 999.5) == 0
+    assert _transition(0, 2, None, line_during_grace=True) == 0
+
+
+def test_return_to_idle_does_not_resync():
+    assert _transition(1, 0, None) == 0
+
+
+def test_ring_seen_by_two_paths_counts_once():
+    coord = _make_coord()
+    coord._fire(const.EVENT_DOORBELL_RINGING, {"source": "log"})
+    coord.hass.loop.advance(1.0)
+    coord._fire(const.EVENT_DOORBELL_RINGING, {"source": "poll"})
+    assert coord.doorbell_count_today == 1
+    coord.hass.loop.advance(30.0)
+    coord._fire(const.EVENT_DOORBELL_RINGING, {"source": "log"})
+    assert coord.doorbell_count_today == 2

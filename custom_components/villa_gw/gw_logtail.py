@@ -12,7 +12,9 @@ import asyncio
 import json
 import logging
 import re
+import socket
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import datetime, timedelta
 
 from ._backoff import Backoff
 from .const import (
@@ -42,9 +44,69 @@ LOG_FILE = "/customer/share/usr-log.log"
 # binary spew or a stuck connection.
 LOG_LINE_MAX_BYTES = 65536
 
+# The log can be silent for many hours, so a read timeout cannot tell "nothing
+# happened" from "connection dead". TCP keepalive can: after a network drop the
+# kernel closes the socket within IDLE + INTERVAL * COUNT seconds.
+CONNECT_TIMEOUT_S = 10
+KEEPALIVE_IDLE_S = 20
+KEEPALIVE_INTERVAL_S = 10
+KEEPALIVE_COUNT = 3
+
+# On reconnect, lines written in the meantime are read again, but only if they
+# are newer than the last line seen and at most this old by the GW's own clock.
+CATCH_UP_LINES = 50
+CATCH_UP_MAX_AGE_S = 30
+MARK_NOW = "VGW-NOW"
+MARK_LIVE = "VGW-LIVE"
+_RE_NOW = re.compile(MARK_NOW + r" (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
+_RE_LINE_TS = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?")
+# The quotes keep the echoed command from looking like the markers themselves.
+TAIL_COMMAND = (
+    f"echo {MARK_NOW} $(date '+%Y-%m-%d %H:%M:%S'); "
+    f"tail -n {CATCH_UP_LINES} {LOG_FILE}; "
+    'echo VGW-"LIVE"; '
+    f"tail -n 0 -F {LOG_FILE}\n"
+)
+
+
+def _enable_keepalive(writer: asyncio.StreamWriter) -> None:
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for name, value in (
+        ("TCP_KEEPIDLE", KEEPALIVE_IDLE_S),
+        ("TCP_KEEPINTVL", KEEPALIVE_INTERVAL_S),
+        ("TCP_KEEPCNT", KEEPALIVE_COUNT),
+    ):
+        if hasattr(socket, name):  # not every platform has all three
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+
+
+def _line_time(line: str) -> datetime | None:
+    m = _RE_LINE_TS.match(line)
+    try:
+        return datetime.fromisoformat(m.group(0)) if m else None
+    except ValueError:
+        return None
+
 
 class VillaGwLogTailMixin:
     """Telnet log-tail + log-line parser. Mixed into VillaGwClient."""
+
+    _tail_writer: asyncio.StreamWriter | None = None
+    _tail_connected = False
+    _tail_resync = False
+    # Time (GW clock) of the newest line handled; None until the first connect.
+    _tail_seen: datetime | None = None
+    # loop.time() of the last live line, lets the poll loop spot a deaf tail.
+    log_tail_last_line_at: float | None = None
+
+    def request_log_resync(self) -> None:
+        """Drop the current tail connection and reconnect without delay."""
+        if self._tail_writer is not None:
+            self._tail_resync = True
+            self._tail_writer.transport.abort()
 
     async def stream_log_events(
         self, handler: Callable[[dict], Awaitable[None]]
@@ -63,35 +125,65 @@ class VillaGwLogTailMixin:
             jitter=BACKOFF_JITTER,
         )
         while True:
+            self._tail_connected = False
             try:
                 await self._tail_once(handler)
                 # Graceful EOF — session ended without error.
                 # Treat as a transient drop; reset and retry quickly.
                 bo.reset()
-                delay = BACKOFF_INITIAL_S
+                delay = 0 if self._tail_resync else BACKOFF_INITIAL_S
                 _LOGGER.info("Telnet tail session ended — reconnecting in %.1fs", delay)
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001
+                if self._tail_connected:
+                    bo.reset()  # it worked until now, not a sustained failure
                 delay = bo.next_delay()
                 _LOGGER.warning(
                     "Telnet tail failed (attempt %d): %s — retry in %.1fs",
                     bo.failure_count, err, delay,
                 )
+            self._tail_resync = False
             await asyncio.sleep(delay)
 
     async def _tail_once(self, handler: Callable[[dict], Awaitable[None]]) -> None:
-        reader, writer = await asyncio.open_connection(self._host, PORT_TELNET)
+        async with asyncio.timeout(CONNECT_TIMEOUT_S):
+            reader, writer = await asyncio.open_connection(self._host, PORT_TELNET)
         _LOGGER.debug("Telnet tail connected to %s", self._host)
         try:
+            _enable_keepalive(writer)
+            self._tail_writer = writer
             await asyncio.sleep(0.5)
             try:
                 await asyncio.wait_for(reader.read(512), timeout=1)
             except asyncio.TimeoutError:
                 pass
-            writer.write(f"tail -F {LOG_FILE}\n".encode())
+            writer.write(TAIL_COMMAND.encode())
             await writer.drain()
+            live = False
+            gw_now: datetime | None = None
             async for line in self._iter_lines(reader):
+                ts = _line_time(line)
+                if live:
+                    self.log_tail_last_line_at = asyncio.get_running_loop().time()
+                elif line.strip() == MARK_LIVE:
+                    live = True
+                    self._tail_connected = True
+                    self._tail_seen = self._tail_seen or gw_now
+                    continue
+                elif m := _RE_NOW.search(line):
+                    gw_now = datetime.fromisoformat(m.group(1))
+                    continue
+                elif (
+                    ts is None
+                    or gw_now is None
+                    or self._tail_seen is None  # first connect: only new lines
+                    or ts <= self._tail_seen
+                    or gw_now - ts > timedelta(seconds=CATCH_UP_MAX_AGE_S)
+                ):
+                    continue
+                if ts is not None:
+                    self._tail_seen = ts
                 event = self._parse_log_line(line)
                 if event:
                     try:
@@ -99,9 +191,11 @@ class VillaGwLogTailMixin:
                     except Exception as err:  # noqa: BLE001
                         _LOGGER.exception("Log event handler failed: %s", err)
         finally:
+            self._tail_writer = None
             writer.close()
             try:
-                await writer.wait_closed()
+                async with asyncio.timeout(2):
+                    await writer.wait_closed()
             except Exception:  # noqa: BLE001
                 pass
 

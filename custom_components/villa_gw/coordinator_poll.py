@@ -13,6 +13,8 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
+from homeassistant.core import callback
+
 from ._backoff import Backoff
 from .api import VillaGwConnectionError
 from .const import (
@@ -29,6 +31,10 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# The GW leaves state 0 when the doorbell rings; the matching log line arrives
+# within about a second. Without one the log tail is deaf and must reconnect.
+LOG_GRACE_S = 2.0
 
 
 class VillaGwPollMixin:
@@ -147,6 +153,14 @@ class VillaGwPollMixin:
                 sleep_for = max(interval, BACKOFF_INITIAL_S)
             await asyncio.sleep(sleep_for)
 
+    @callback
+    def _check_log_tail_alive(self, changed_at: float) -> None:
+        """Reconnect the log tail if a state change produced no log line."""
+        last = self.client.log_tail_last_line_at
+        if last is None or last < changed_at - LOG_GRACE_S:
+            _LOGGER.warning("GW state changed but the log tail is silent, reconnecting")
+            self.client.request_log_resync()
+
     async def _on_state_transition(
         self,
         prev_state: int,
@@ -162,6 +176,11 @@ class VillaGwPollMixin:
         prev_has_call = bool(prev_call) and any(c for c in prev_call)
         new_has_call = bool(new_call) and any(c for c in new_call)
         was_live = self.live_view_active
+
+        if self._tail_task is not None and prev_state == 0 and new_state != 0:
+            self.hass.loop.call_later(
+                LOG_GRACE_S, self._check_log_tail_alive, self.hass.loop.time()
+            )
 
         # Always fire the generic transition event — automations can match on this
         self._fire(

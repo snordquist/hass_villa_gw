@@ -4,6 +4,19 @@ All notable changes to this integration are documented here. The format
 loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.6.1] — 2027-01-01
+
+### Fixed
+- **Doorbell presses were lost after a short network drop.** The log tail kept
+  waiting on a dead TCP connection. Keepalive now detects it within 50 s.
+- After a reconnect, lines written in the meantime (max. 30 s old) are read
+  again; rings already handled and older ones no longer fire a second time.
+- If the GW leaves its idle state without any log line, the tail reconnects at
+  once and picks up the ring.
+- Retry delay starts over after a session that worked.
+- Daily ring and call counters now count every ring, also those only seen by
+  the log tail or the SIP listener.
+
 ## [0.6.0]
 
 - feat(media_source): new combined doorbell-recordings media source
